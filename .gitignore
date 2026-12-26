@@ -1,0 +1,11 @@
+# test scripts, emulator runs, old builds
+/work/
+/host/
+/tools/bin/
+# build output
+/games/*/b*/
+/games/*/host/
+*.nds
+*.elf
+*.map
+__pycache__/

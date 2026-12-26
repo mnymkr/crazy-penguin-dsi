@@ -1,0 +1,196 @@
+diff --git a/src/ARM.cpp b/src/ARM.cpp
+index 3937a99..312d48d 100644
+--- a/src/ARM.cpp
++++ b/src/ARM.cpp
+@@ -29,6 +29,8 @@
+ #include "GPU.h"
+ #include "ARMJIT_Memory.h"
+ 
++#include <unordered_map>
++bool g_simProfOn = false; std::unordered_map<unsigned long long, unsigned long long> g_simProf; unsigned long long g_simNext = 0;
+ namespace melonDS
+ {
+ using Platform::Log;
+@@ -697,6 +699,11 @@ void ARMv5::Execute()
+                 else
+                     AddCycles_C();
+             }
++            if (g_simProfOn && NDS.ARM9Timestamp >= g_simNext) {
++                if (g_simNext + 100000 < NDS.ARM9Timestamp) g_simNext = NDS.ARM9Timestamp;
++                g_simNext += 211;
++                g_simProf[((unsigned long long)R[15] << 32) | R[14]]++;
++            }
+ 
+             // TODO optimize this shit!!!
+             if (Halted)
+diff --git a/src/ARM.h b/src/ARM.h
+index 88f970b..2268fb8 100644
+--- a/src/ARM.h
++++ b/src/ARM.h
+@@ -364,6 +364,17 @@ public:
+ 
+     u8* CurICacheLine;
+ 
++    // timing-only model of the ARM946E-S caches (8 KB I / 4 KB D, 4-way, 32-byte lines)
++    u32 SimITag[64*4]; u8 SimIRR[64];
++    u32 SimDTag[32*4]; u8 SimDDirty[32*4]; u8 SimDRR[32];
++    u32 SimRng;
++    u64 SimStats[6]; // ihit imiss dhit dmiss dwb wmiss
++    bool SimOn;
++    u32 SimLineFill(u32 addr);
++    u32 SimICode(u32 addr);
++    u32 SimDRead(u32 addr, bool seq);
++    u32 SimDWrite(u32 addr, bool seq);
++
+     bool (*GetMemRegion)(u32 addr, bool write, MemRegion* region);
+ 
+ #ifdef GDBSTUB_ENABLED
+diff --git a/src/CP15.cpp b/src/CP15.cpp
+index 9fa0281..b41f53f 100644
+--- a/src/CP15.cpp
++++ b/src/CP15.cpp
+@@ -1,3 +1,4 @@
++#include <stdlib.h>
+ /*
+     Copyright 2016-2026 melonDS team
+ 
+@@ -41,6 +42,10 @@ const int kCodeCacheTiming = 3;//5;
+ 
+ void ARMv5::CP15Reset()
+ {
++    for (auto& x : SimITag) x = 0xFFFFFFFF; for (auto& x : SimDTag) x = 0xFFFFFFFF;
++    memset(SimDDirty, 0, sizeof SimDDirty); memset(SimIRR, 0, sizeof SimIRR); memset(SimDRR, 0, sizeof SimDRR); memset(SimStats, 0, sizeof SimStats);
++    SimRng = 0x12345678; SimOn = getenv("MCACHESIM") != nullptr;
++
+     CP15Control = 0x2078; // dunno
+ 
+     RNGSeed = 44203;
+@@ -781,6 +786,48 @@ u32 ARMv5::CP15Read(u32 id) const
+ // TCM are handled here.
+ // TODO: later on, handle PU, and maybe caches
+ 
++
++// ---- timing-only cache model (enabled with env MCACHESIM=1)
++static inline u32 simVictim(u8& rr, u32& rng, bool roundrobin)
++{
++    if (roundrobin) { u32 l = rr; rr = (rr + 1) & 3; return l; }
++    rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
++    return rng >> 30;
++}
++u32 ARMv5::SimLineFill(u32 addr)
++{
++    return (NDS.ARM9MemTimings[addr >> 14][2] + (NDS.ARM9MemTimings[addr >> 14][3] * 7)) << NDS.ARM9ClockShift;
++}
++u32 ARMv5::SimICode(u32 addr)
++{
++    u32 set = (addr >> 5) & 63, tag = addr >> 11;
++    u32* t = &SimITag[set * 4];
++    for (int i = 0; i < 4; i++) if (t[i] == tag) { SimStats[0]++; return 0; }
++    SimStats[1]++;
++    t[simVictim(SimIRR[set], SimRng, CP15Control & (1<<14))] = tag;
++    return SimLineFill(addr);
++}
++u32 ARMv5::SimDRead(u32 addr, bool seq)
++{
++    u32 set = (addr >> 5) & 31, tag = addr >> 10;
++    u32* t = &SimDTag[set * 4];
++    for (int i = 0; i < 4; i++) if (t[i] == tag) { SimStats[2]++; return seq ? 1 : kDataCacheTiming; }
++    SimStats[3]++;
++    u32 v = simVictim(SimDRR[set], SimRng, CP15Control & (1<<14));
++    u32 c = SimLineFill(addr);
++    if (SimDDirty[set * 4 + v]) { SimStats[4]++; c += SimLineFill(addr); }
++    t[v] = tag; SimDDirty[set * 4 + v] = 0;
++    return c;
++}
++u32 ARMv5::SimDWrite(u32 addr, bool seq)
++{
++    u32 set = (addr >> 5) & 31, tag = addr >> 10;
++    u32* t = &SimDTag[set * 4];
++    for (int i = 0; i < 4; i++) if (t[i] == tag) { SimStats[2]++; SimDDirty[set * 4 + i] = 1; return seq ? 1 : kDataCacheTiming; }
++    SimStats[5]++;   // write miss: no allocation, goes through the write buffer
++    return (seq ? NDS.ARM9MemTimings[addr >> 14][3] : NDS.ARM9MemTimings[addr >> 14][2]) << NDS.ARM9ClockShift;
++}
++
+ u32 ARMv5::CodeRead32(u32 addr, bool branch)
+ {
+     /*if (branch || (!(addr & 0xFFF)))
+@@ -805,6 +852,7 @@ u32 ARMv5::CodeRead32(u32 addr, bool branch)
+             CodeCycles = kCodeCacheTiming;//ICacheLookup(addr);
+         else
+             CodeCycles = 1;
++        if (SimOn && (branch || !(addr & 0x1F))) CodeCycles += SimICode(addr);
+ 
+         //return *(u32*)&CurICacheLine[addr & 0x1C];
+     }
+@@ -839,7 +887,7 @@ void ARMv5::DataRead8(u32 addr, u32* val)
+     }
+ 
+     *val = BusRead8(addr);
+-    DataCycles = MemTimings[addr >> 12][1];
++    DataCycles = (SimOn && (PU_Map[addr>>12] & 0x10)) ? SimDRead(addr, false) : MemTimings[addr >> 12][1];
+ }
+ 
+ void ARMv5::DataRead16(u32 addr, u32* val)
+@@ -868,7 +916,7 @@ void ARMv5::DataRead16(u32 addr, u32* val)
+     }
+ 
+     *val = BusRead16(addr);
+-    DataCycles = MemTimings[addr >> 12][1];
++    DataCycles = (SimOn && (PU_Map[addr>>12] & 0x10)) ? SimDRead(addr, false) : MemTimings[addr >> 12][1];
+ }
+ 
+ void ARMv5::DataRead32(u32 addr, u32* val)
+@@ -897,7 +945,7 @@ void ARMv5::DataRead32(u32 addr, u32* val)
+     }
+ 
+     *val = BusRead32(addr);
+-    DataCycles = MemTimings[addr >> 12][2];
++    DataCycles = (SimOn && (PU_Map[addr>>12] & 0x10)) ? SimDRead(addr, false) : MemTimings[addr >> 12][2];
+ }
+ 
+ void ARMv5::DataRead32S(u32 addr, u32* val)
+@@ -918,7 +966,7 @@ void ARMv5::DataRead32S(u32 addr, u32* val)
+     }
+ 
+     *val = BusRead32(addr);
+-    DataCycles += MemTimings[addr >> 12][3];
++    DataCycles += (SimOn && (PU_Map[addr>>12] & 0x10)) ? SimDRead(addr, true) : MemTimings[addr >> 12][3];
+ }
+ 
+ void ARMv5::DataWrite8(u32 addr, u8 val)
+@@ -946,7 +994,7 @@ void ARMv5::DataWrite8(u32 addr, u8 val)
+     }
+ 
+     BusWrite8(addr, val);
+-    DataCycles = MemTimings[addr >> 12][1];
++    DataCycles = (SimOn && (PU_Map[addr>>12] & 0x10)) ? SimDWrite(addr, false) : MemTimings[addr >> 12][1];
+ }
+ 
+ void ARMv5::DataWrite16(u32 addr, u16 val)
+@@ -976,7 +1024,7 @@ void ARMv5::DataWrite16(u32 addr, u16 val)
+     }
+ 
+     BusWrite16(addr, val);
+-    DataCycles = MemTimings[addr >> 12][1];
++    DataCycles = (SimOn && (PU_Map[addr>>12] & 0x10)) ? SimDWrite(addr, false) : MemTimings[addr >> 12][1];
+ }
+ 
+ void ARMv5::DataWrite32(u32 addr, u32 val)
+@@ -1006,7 +1054,7 @@ void ARMv5::DataWrite32(u32 addr, u32 val)
+     }
+ 
+     BusWrite32(addr, val);
+-    DataCycles = MemTimings[addr >> 12][2];
++    DataCycles = (SimOn && (PU_Map[addr>>12] & 0x10)) ? SimDWrite(addr, false) : MemTimings[addr >> 12][2];
+ }
+ 
+ void ARMv5::DataWrite32S(u32 addr, u32 val)
+@@ -1030,7 +1078,7 @@ void ARMv5::DataWrite32S(u32 addr, u32 val)
+     }
+ 
+     BusWrite32(addr, val);
+-    DataCycles += MemTimings[addr >> 12][3];
++    DataCycles += (SimOn && (PU_Map[addr>>12] & 0x10)) ? SimDWrite(addr, true) : MemTimings[addr >> 12][3];
+ }
+ 
+ void ARMv5::GetCodeMemRegion(u32 addr, MemRegion* region)
